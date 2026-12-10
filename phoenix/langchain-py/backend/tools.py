@@ -1,3 +1,4 @@
+import re
 from typing import Optional
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
@@ -33,7 +34,46 @@ class SearchProductsInput(BaseModel):
     max_age: Optional[int] = Field(
         None, description="Maximum age in years for the target child"
     )
-    category: Optional[str] = Field(None, description="Product category to filter by")
+    category: Optional[str] = Field(None, description=(
+            "Optional product category to filter by. Case and punctuation are "
+            "ignored (e.g. 'Board Games' matches 'board-games'); unrecognized "
+            "values are ignored rather than returning no results."
+        ),
+    )
+
+
+_CATEGORY_STOPWORDS = {"toy", "toys", "and", "the", "for"}
+
+
+def _norm_tokens(text: str) -> list[str]:
+    """Lowercase and split on any non-alphanumeric run ("Arts & Crafts" -> [arts, crafts])."""
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _resolve_category(category: Optional[str]) -> Optional[str]:
+    """Map a free-form category (e.g. "Board Games", "Outdoor Toys") onto the
+    catalog's canonical category value (e.g. "board-games", "outdoor").
+
+    Returns None when nothing matches, so callers can ignore the filter instead
+    of returning an empty result.
+    """
+    if not category:
+        return None
+    wanted = _norm_tokens(category)
+    if not wanted:
+        return None
+    wanted_set = set(wanted)
+    wanted_core = {t for t in wanted if t not in _CATEGORY_STOPWORDS}
+    best: Optional[str] = None
+    best_len = 0
+    for canonical in sorted({p["category"] for p in products}):
+        toks = _norm_tokens(canonical)
+        if toks == wanted:
+            return canonical
+        core = {t for t in toks if t not in _CATEGORY_STOPWORDS}
+        if core and core <= (wanted_core or wanted_set) and len(core) > best_len:
+            best, best_len = canonical, len(core)
+    return best
 
 
 @tool("search-products", args_schema=SearchProductsInput)
@@ -46,13 +86,14 @@ def search_products(
 ) -> dict:
     """Search the toy store inventory by text query, keywords, age range, or category. Use this when the user wants to find or browse products."""
     filtered = list(products)
+    resolved_category = _resolve_category(category)
 
     # If there's a text query, try vector search first
     if query:
         # Build ChromaDB where filter for metadata
         conditions: list[dict] = []
-        if category:
-            conditions.append({"category": {"$eq": category.lower()}})
+        if resolved_category:
+            conditions.append({"category": {"$eq": resolved_category}})
         if min_age is not None:
             conditions.append({"ageMax": {"$gte": min_age}})
         if max_age is not None:
@@ -65,6 +106,10 @@ def search_products(
             where = {"$and": conditions}
 
         vector_ids = vector_search(query, 20, where)
+        if not vector_ids and where is not None:
+            # Filters are soft: retry as a plain text query rather than
+            # reporting "no products".
+            vector_ids = vector_search(query, 20, None)
 
         if vector_ids and len(vector_ids) > 0:
             id_set = set(vector_ids)
@@ -116,9 +161,8 @@ def search_products(
     if max_age is not None:
         filtered = [p for p in filtered if p["ageRange"]["min"] <= max_age]
 
-    if category:
-        cat = category.lower()
-        filtered = [p for p in filtered if cat in p["category"].lower()]
+    if resolved_category:
+        filtered = [p for p in filtered if p["category"] == resolved_category]
 
     results = [_to_search_result(p) for p in filtered[:10]]
     return {"results": results, "totalFound": len(filtered)}
